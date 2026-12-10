@@ -12,6 +12,10 @@ remaining ad breaks sell too cheaply. The recommendation stays pending until a n
 After the event, every market resolves against what actually happened, settlement reconciles to the share, and every
 forecaster is scored.
 
+**Live dashboard: [tam-ds.github.io/bingebook](https://tam-ds.github.io/bingebook/)**
+
+![BingeBook overview: 300 events, 300/300 settlements reconciled, 300/300 ledgers verified, 13% lower forecast error](docs/img/overview.png)
+
 > All viewership, participants and outcomes are synthetic. No real money, no payouts, no real platform data, and no
 > affiliation with any streaming service. This is a reference implementation, not a production system.
 
@@ -29,6 +33,10 @@ The pooled market beat the average participant by 13% and three of the four part
 scored slightly better. That is a finding, not a failure: the market's job is to combine the agent with three human
 reads, and the scoreboard tells you exactly how much each one adds.
 
+![One event minute by minute: implied probability crosses the 80% rule at minute 76; the audience crosses 25 million at minute 82](docs/img/live-event.png)
+
+![Calibration across 300 events and the forecaster scoreboard](docs/img/forecasters.png)
+
 ### Tuning the alert rule on outcomes
 
 Every price path replayed under four thresholds (two consecutive minutes above the line):
@@ -44,7 +52,11 @@ The first design used 80%. It never cried wolf, but it caught only a quarter of 
 spare. At 70%, precision stays at 94% while recall nearly doubles and the warning grows to 12 minutes. The data, not the
 first guess, sets the threshold.
 
-Open `docs/index.html` for the dashboard: one event minute by minute, calibration across the season, the scoreboard,
+![Threshold sweep: 70% keeps 94% precision with a 12-minute median warning](docs/img/threshold-sweep.png)
+
+![Settlement record that reconciles, with a tamper test that rejects an edited trade](docs/img/settlement.png)
+
+Open the [live dashboard](https://tam-ds.github.io/bingebook/) (or `docs/index.html`) for one event minute by minute, calibration across the season, the scoreboard,
 the threshold sweep, and a settlement record with a live tamper test.
 
 ## How it works
