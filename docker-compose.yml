@@ -1,0 +1,13 @@
+# Optional: stream trades, prices, viewership and settlements through Redpanda (Kafka API).
+#   docker compose up -d
+#   pip install -e ".[kafka]"
+#   BINGEBOOK_KAFKA=localhost:9092 python -m bingebook.cli
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.2.4
+    command:
+      - redpanda start --smp 1 --overprovisioned --node-id 0
+      - --kafka-addr PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr PLAINTEXT://localhost:9092
+    ports:
+      - "9092:9092"
