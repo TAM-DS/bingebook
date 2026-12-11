@@ -1,5 +1,9 @@
 # BingeBook
 
+**Live TV is back.**  Boxing, football, live talent shows with real-time voting. Every live event raises the same question on the ad side: if tonight's audience is bigger than forecast, are you selling the last ad breaks too cheap?
+
+BingeBook is a play-money internal prediction market built to answer it.
+
 **An internal prediction market for live-event ad yield, where every forecast gets settled and scored.**
 
 Streaming culture meets Wall Street order books. Sales planners, ad ops, content marketing and a forecast agent trade
