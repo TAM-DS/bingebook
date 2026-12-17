@@ -24,3 +24,30 @@ def test_deletion_is_detected():
     del led.entries[1]
     ok, bad = led.verify()
     assert not ok and bad == 1
+
+
+def test_tail_truncation_cannot_be_hidden_by_appending_again():
+    import pytest
+
+    ledger = Ledger()
+    ledger.append("trade", {"shares": 3})
+    ledger.append("settle", {"paid_out": 3})
+    ledger.entries.pop()
+    assert ledger.verify() == (False, 1)
+    with pytest.raises(ValueError, match="length or head"):
+        ledger.append("settle", {"paid_out": 2})
+    ledger.entries.clear()
+    assert ledger.verify() == (False, 0)
+
+
+def test_payload_snapshotted_and_different_valid_chain_fails_original_checkpoint():
+    from bingebook.ledger import verify_entries
+
+    original, other = Ledger(), Ledger()
+    payload = {"shares": [1, 2]}
+    original.append("trade", payload)
+    payload["shares"].append(3)
+    other.append("trade", payload)
+    assert original.verify() == (True, None)
+    assert other.verify() == (True, None)
+    assert verify_entries(other.entries, original.checkpoint) == (False, 0)

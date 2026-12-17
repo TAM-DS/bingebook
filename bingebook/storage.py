@@ -9,12 +9,15 @@ from __future__ import annotations
 import csv
 import json
 import tempfile
+from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
 
 import duckdb
 
 from .scoring import brier
 from .sim import EventResult
+from .verify import checkpoint_path, verify_season
 
 SCHEMAS = {
     "events": "event_id VARCHAR, true_peak DOUBLE, outcome BOOLEAN, close_price DOUBLE, alert_minute INTEGER, "
@@ -45,16 +48,27 @@ def _rows(results: list[EventResult]) -> dict[str, list[list]]:
 
 
 def write_season(results: list[EventResult], path: Path) -> None:
+    """Stage and verify the database before replacing any previous results."""
+    checks = {r.event_id: asdict(r.ledger.checkpoint) for r in results}
+    if not results or len(checks) != len(results):
+        raise ValueError("a season needs unique, nonempty event IDs")
+    for r in results:
+        if not (r.event_id and r.ledger.entries and r.ledger.entries[-1].kind == "settle"
+                and r.ledger.entries[-1].payload == r.settlement and r.settlement["reconciled"]):
+            raise ValueError(f"{r.event_id} has no matching final settlement")
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
-    con = duckdb.connect(str(path))
-    with tempfile.TemporaryDirectory() as tmp:
-        for table, rows in _rows(results).items():
-            f = Path(tmp) / f"{table}.csv"
-            with f.open("w", newline="", encoding="utf-8") as fh:
-                csv.writer(fh).writerows(rows)
-            cols = ", ".join(f"'{c.split()[0]}': '{c.split()[1]}'" for c in SCHEMAS[table].split(", "))
-            con.execute(f"CREATE TABLE {table} ({SCHEMAS[table]})")
-            con.execute(f"INSERT INTO {table} SELECT * FROM read_csv('{f.as_posix()}', header=false, columns={{{cols}}})")
-    con.close()
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        db = Path(tmp) / "season.duckdb"
+        checkpoint_path(db).write_text(json.dumps(checks, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        with closing(duckdb.connect(str(db))) as con:
+            for table, rows in _rows(results).items():
+                f = Path(tmp) / f"{table}.csv"
+                with f.open("w", newline="", encoding="utf-8") as fh:
+                    csv.writer(fh).writerows(rows)
+                cols = ", ".join(f"'{c.split()[0]}': '{c.split()[1]}'" for c in SCHEMAS[table].split(", "))
+                con.execute(f"CREATE TABLE {table} ({SCHEMAS[table]})")
+                con.execute(f"INSERT INTO {table} SELECT * FROM read_csv(?, header=false, columns={{{cols}}})",
+                            [str(f)])
+        verify_season(db)
+        db.replace(path)
+        checkpoint_path(db).replace(checkpoint_path(path))

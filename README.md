@@ -1,22 +1,20 @@
 # BingeBook
 
-**Live TV is back.**  Boxing, football, live talent shows with real-time voting. Every live event raises the same question on the ad side: if tonight's audience is bigger than forecast, are you selling the last ad breaks too cheap?
+**A live-event prediction market for ad yield** · [Try the dashboard](https://tam-ds.github.io/bingebook/) · [View test runs](https://github.com/TAM-DS/bingebook/actions/workflows/ci.yml)
 
-BingeBook is a play-money internal prediction market built to answer it.
+Live TV is back. If tonight’s audience beats the forecast, are we selling the last ad breaks too cheaply?
 
-**An internal prediction market for live-event ad yield, where every forecast gets settled and scored.**
+BingeBook brings a Wall Street market mechanism to that decision. Simulated sales, ad operations, marketing and
+forecasting participants trade play-money contracts on one question.
 
-Streaming culture meets Wall Street order books. Sales planners, ad ops, content marketing and a forecast agent trade
-**play-money** contracts on one question during a live event:
+> Will the peak five-minute average audience reach 25 million viewers?
 
-> Will the peak 5-minute average of concurrent viewers reach 25 million?
+When the implied probability holds at or above 80% for two consecutive minutes, the system recommends reviewing
+the minimum price per thousand impressions (CPM floor). A named, simulated reviewer decides. The market never
+changes an ad price. Every contract settles against the simulated audience, and every forecast gets scored.
 
-When the market's implied probability holds above a threshold, BingeBook raises a **CPM-floor review** before the
-remaining ad breaks sell too cheaply. The recommendation stays pending until a named reviewer approves it.
-After the event, every market resolves against what actually happened, settlement reconciles to the share, and every
-forecaster is scored.
-
-**Live dashboard: [tam-ds.github.io/bingebook](https://tam-ds.github.io/bingebook/)**
+**Try it.** Open [the review-time comparison](https://tam-ds.github.io/bingebook/#review) and switch from
+two minutes to ten. Watch how many correct alerts still leave time to act.
 
 ![BingeBook overview: 300 events, 300/300 settlements reconciled, 300/300 ledgers verified, 13% lower forecast error](docs/img/overview.png)
 
@@ -28,85 +26,119 @@ forecaster is scored.
 | What was measured | Result |
 | --- | --- |
 | Settlements reconciled to the share | **300 / 300** |
-| Audit ledgers verified (hash chain intact) | **300 / 300** |
+| Ledgers verified against entry counts and final hashes | **300 / 300** |
 | Market forecast error (Brier, lower is better) | **0.136** |
 | Average individual participant | 0.156 (the market is **13% better**) |
 | Best single participant (the forecast agent) | 0.133 |
 
-The pooled market beat the average participant by 13% and three of the four participants. The forecast agent alone
-scored slightly better. That is a finding, not a failure: the market's job is to combine the agent with three human
-reads, and the scoreboard tells you exactly how much each one adds.
+The market’s Brier score was 13% lower than the average individual score. The forecast agent alone
+scored slightly better than the market. Both results come from the same synthetic season.
+
+In the featured event, the alert fired at minute 76, approval arrived at minute 78 and the five-minute
+average crossed 25 million at minute 82. That left **four minutes to act**.
 
 ![One event minute by minute: implied probability crosses the 80% rule at minute 76; the audience crosses 25 million at minute 82](docs/img/live-event.png)
 
 ![Calibration across 300 events and the forecaster scoreboard](docs/img/forecasters.png)
 
-### Tuning the alert rule on outcomes
+### How often was there time to act?
 
-Every price path replayed under four thresholds (two consecutive minutes above the line):
+Of 300 events, 145 reached the audience target. A **timely review** finishes strictly before the first crossing.
+The table assumes a two-minute review. The live simulation uses the 80% rule. The other thresholds replay
+the very same price paths without changing the original decisions.
 
-| Threshold | Alerts | False alarms | Precision | Recall | Median warning |
-| --- | --- | --- | --- | --- | --- |
-| 60% | 169 | 61 | 64% | 74% | 33 min |
-| **70%** | **71** | **4** | **94%** | **46%** | **12 min** |
-| 80% | 36 | 0 | 100% | 25% | 5 min |
-| 90% | 12 | 0 | 100% | 8% | 0 min |
+| Threshold | Alerts | False alarms | Precision | Recall | Median lead | Timely reviews |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 60% | 169 | 61 | 64% | 74% | 33 min | 108 / 145 |
+| **70% replay** | **71** | **4** | **94%** | **46%** | **12 min** | **63 / 145** |
+| 80% default | 36 | 0 | 100% | 25% | 5 min | 22 / 145 |
+| 90% | 12 | 0 | 100% | 8% | 0 min | 0 / 145 |
 
-The first design used 80%. It never cried wolf, but it caught only a quarter of sellouts with about five minutes to
-spare. At 70%, precision stays at 94% while recall nearly doubles and the warning grows to 12 minutes. The data, not the
-first guess, sets the threshold.
+Moving from 80% to 70% adds **41 timely reviews and four false alarms**. With a ten-minute review,
+the comparison changes to 42 timely reviews at 70% and three at 80%. The business decision depends on
+how much each missed opportunity costs and how much review capacity the team has.
 
-![Threshold sweep: 70% keeps 94% precision with a 12-minute median warning](docs/img/threshold-sweep.png)
+Precision and recall include correct alerts that arrive too late. Median lead includes true alerts at or
+before the crossing. At 80%, one alert arrived at the crossing and five arrived afterward. An alert at the
+crossing contributes zero minutes of lead and cannot count as timely.
 
-![Settlement record that reconciles, with a tamper test that rejects an edited trade](docs/img/settlement.png)
+![Approval delay comparison across four probability thresholds](docs/img/threshold-sweep.png)
 
-Open the [live dashboard](https://tam-ds.github.io/bingebook/) (or `docs/index.html`) for one event minute by minute, calibration across the season, the scoreboard,
-the threshold sweep, and a settlement record with a live tamper test.
+### Build for the 1%
+
+- **A settlement retries.** The same outcome returns the existing receipt with no second credit.
+  A conflicting outcome fails. A reconciliation failure leaves balances and the final settlement record untouched.
+- **A ledger loses its final entry.** The remaining prefix still forms a valid chain. Comparing the count and
+  final hash with the saved checkpoint exposes the deletion.
+- **A minute is repeated or missing.** Repeated observations cannot satisfy the two-minute rule, and a gap resets the streak.
+- **Nobody reaches the target.** The report and command line show undefined recall as `n/a`.
+
+![Settlement verification detects both an altered trade and a missing final entry](docs/img/settlement.png)
 
 ## How it works
 
-```
-synthetic viewership ──▶ participants form beliefs ──▶ LMSR market maker ──▶ implied probability
-        │                     (dispersed information)        │                        │
-        │                                                     ▼                        ▼
-        │                                         hash-chained audit ledger ◀── surge rule (recommend only)
-        │                                                     │                        │
-        └──────────── outcome (5-min average) ───────▶ settlement + reconciliation    human approval
-                                                              │
-                                                              ▼
-                                         scoring: Brier, calibration, alert precision/recall/lead time
+```mermaid
+flowchart TD
+    A["Synthetic audience"] --> B["Four simulated forecasters"]
+    B --> C["LMSR market"]
+    C --> D["Sustained probability check"]
+    D --> E["CPM floor review"]
+    A --> F["Settle against five-minute average"]
+    C --> F
+    C --> G["Event ledger"]
+    E --> G
+    F --> G
+    G --> H["Verify against checkpoints"]
+    F --> I["Score and replay thresholds"]
 ```
 
-- **Pricing: LMSR.** The logarithmic market scoring rule always quotes a price, so a thin internal market still
+- **LMSR pricing.** The logarithmic market scoring rule always quotes a price, so a thin internal market still
   works. The market maker's worst-case loss is capped at `b × ln 2`, which is checked at every settlement.
 - **Dispersed information.** Each role has its own read on when the audience will arrive (promo pushes, social buzz,
   regional schedules). The market pools those reads into one number.
-- **Governance.** The market can propose; the system decides what is authorized. Alerts are recommendations with
+- **Governance.** Alerts are recommendations with
   status `pending_approval` until a reviewer signs off, and both steps land in the ledger.
 - **Settlement that reconciles.** Every winning share pays exactly one point, paid-out points must equal winning shares,
   and the market maker must stay within its subsidy. If the books don't balance, settlement raises instead of finishing.
-- **Tamper evidence.** Each ledger entry hashes its content plus the previous hash. Editing or deleting any past entry
-  is caught at that entry.
+- **Tamper evidence.** Each ledger entry hashes its content and the previous hash. Each append also updates a separate checkpoint.
 - **Measurement first.** Markets are scored with Brier score and calibration. Rules are scored with precision, recall
   and lead time, and tuned by replaying every price path.
 
 ## Run it
 
+Use Python 3.11, 3.12 or 3.13 from the repository root. The default run uses an in-memory event bus.
+
 ```bash
 pip install -e ".[dev]"
 pytest -q
 python -m bingebook.cli --events 300 --seed 42
+python -m bingebook.verify out/bingebook.duckdb
 ```
 
-This writes `out/bingebook.duckdb` (events, prices, viewership, settlements and the full ledger) and
-`docs/index.html`. Every number in this README is a query away:
+The simulator stages and verifies a DuckDB database, then writes `out/bingebook.duckdb`,
+`out/bingebook.duckdb.checkpoints.json` and a self-contained `docs/index.html`.
+Open the HTML file locally to explore the results. You can also query the saved season.
 
 ```sql
 SELECT count(*) FILTER (WHERE reconciled) AS reconciled, avg(market_brier) AS brier
 FROM settlements JOIN events USING (event_id);
 ```
 
-### Optional: stream through Kafka (Redpanda)
+### Verify a saved season
+
+Save a trusted copy of the checkpoint file separately before rerunning the simulator.
+To check an archived database, pass that copy explicitly.
+
+```bash
+python -m bingebook.verify out/bingebook.duckdb --checkpoints /path/to/trusted.checkpoints.json
+```
+
+The verifier checks the event IDs, every ledger row, the entry count and the final hash. A mismatch exits
+with status 1. Keep the trusted copy outside the database’s write boundary. Someone able to replace both
+files can produce a matching pair. The verifier covers the event ledgers. It does not certify the numerical
+contents of all analytical tables.
+
+### Optional Kafka stream with Redpanda
 
 ```bash
 docker compose up -d
@@ -117,7 +149,7 @@ BINGEBOOK_KAFKA=localhost:9092 python -m bingebook.cli
 Trades, prices, viewership, alerts and settlements are published to their own topics. Without `BINGEBOOK_KAFKA`, an
 in-memory bus carries the same messages, so the project runs on any laptop.
 
-## Roadmap: three more markets on the same engine
+## Three possible markets for the same engine
 
 | Market | Question it trades | Signal it raises |
 | --- | --- | --- |
@@ -147,11 +179,12 @@ bingebook/
   rules.py     surge rule (recommend, then approve)
   sim.py       synthetic live events and participants
   scoring.py   Brier, calibration, alert quality, threshold sweep
-  storage.py   DuckDB persistence
+  storage.py   staged DuckDB export and checkpoints
+  verify.py    independent verification of persisted ledgers
   report.py    self-contained HTML dashboard
   stream.py    in-memory bus or Kafka
   cli.py       run a season end to end
-tests/         16 tests: pricing, ledger tamper detection, settlement, rules, season results
+tests/         pricing, tamper detection, settlement retries, approvals, CLI and season checks
 ```
 
-Built with Claude Code. Apache-2.0 licensed.
+Apache-2.0 licensed. Built with Claude Code and OpenAI Codex.

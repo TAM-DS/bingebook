@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from . import lmsr
 from .ledger import Ledger
 from .market import Market, TradeRejected
-from .rules import SurgeRule
+from .rules import REVIEW_MINUTES, SurgeRule
 from .stream import InMemoryBus
 
 THRESHOLD = 25_000_000
@@ -74,6 +74,11 @@ class EventResult:
     ledger: Ledger = field(repr=False)
 
 
+def rolling_audience(viewers: list[float]) -> list[float]:
+    """Trailing five minutes, using the available observations during warm-up."""
+    return [sum(viewers[max(0, t - 4):t + 1]) / min(t + 1, 5) for t in range(len(viewers))]
+
+
 def simulate_event(event_id: str, seed: int, bus: InMemoryBus | None = None, b: float = 150.0) -> EventResult:
     rng = random.Random(seed)
     bus = bus or InMemoryBus()
@@ -89,7 +94,7 @@ def simulate_event(event_id: str, seed: int, bus: InMemoryBus | None = None, b: 
         for t in range(MINUTES)
     ]
     # Resolve on the 5-minute average, the way a measurement team would, not on one noisy minute.
-    smoothed = [sum(viewers[max(0, t - 4): t + 1]) / len(viewers[max(0, t - 4): t + 1]) for t in range(MINUTES)]
+    smoothed = rolling_audience(viewers)
     outcome = max(smoothed) >= THRESHOLD
     crossing = next((t for t, v in enumerate(smoothed) if v >= THRESHOLD), None)
 
@@ -145,11 +150,14 @@ def simulate_event(event_id: str, seed: int, bus: InMemoryBus | None = None, b: 
         alert = rule.observe(t, market.p_yes)
         if alert:
             bus.publish("alerts", alert)
-            # Simulated human sign-off two minutes later; in production this is a real reviewer.
-            rule.approve(t + 2, reviewer="yield_lead (simulated)")
+        if rule.fired_at is not None and t == rule.fired_at + REVIEW_MINUTES:
+            rule.approve(t, reviewer="yield_lead (simulated)")
 
     close_price = market.p_yes
     market.close(CLOSE_MINUTE)
+    # A late signal may still be pending when trading closes.
+    if rule.fired_at is not None and rule.fired_at + REVIEW_MINUTES > CLOSE_MINUTE:
+        rule.approve(rule.fired_at + REVIEW_MINUTES, reviewer="yield_lead (simulated)")
     settlement = market.settle(outcome)
     bus.publish("settlements", settlement)
     return EventResult(event_id, true_peak, outcome, viewers, prices, dict(beliefs), close_price,
@@ -157,5 +165,7 @@ def simulate_event(event_id: str, seed: int, bus: InMemoryBus | None = None, b: 
 
 
 def simulate_season(n_events: int, seed: int, bus: InMemoryBus | None = None) -> list[EventResult]:
+    if n_events <= 0:
+        raise ValueError("events must be positive")
     bus = bus or InMemoryBus()
     return [simulate_event(f"live-{i:03d}", seed * 10_000 + i, bus) for i in range(n_events)]
