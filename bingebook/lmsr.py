@@ -28,7 +28,11 @@ def cost(q_yes: float, q_no: float, b: float) -> float:
 
 def price_yes(q_yes: float, q_no: float, b: float) -> float:
     """Instantaneous price (implied probability) of YES."""
-    return 1.0 / (1.0 + math.exp((q_no - q_yes) / b))
+    gap = (q_no - q_yes) / b
+    if gap > 0:
+        exp_neg = math.exp(-gap)
+        return exp_neg / (1.0 + exp_neg)
+    return 1.0 / (1.0 + math.exp(gap))
 
 
 def trade_cost(q_yes: float, q_no: float, b: float, side: str, shares: float) -> float:

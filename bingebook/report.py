@@ -6,8 +6,9 @@ import copy
 import html
 from pathlib import Path
 
+from .rules import DEFAULT_THRESHOLD, REVIEW_MINUTES
 from .scoring import Scorecard
-from .sim import CLOSE_MINUTE, MINUTES, THRESHOLD, EventResult
+from .sim import CLOSE_MINUTE, MINUTES, THRESHOLD, EventResult, rolling_audience
 
 BG, PANEL, BORDER, INK, MUTED = "#0E1116", "#161B22", "#2A313B", "#F2EFE9", "#9BA3AE"
 AMBER, BLUE, GREEN, RED = "#F5A524", "#4DA3FF", "#3DD68C", "#FF6B5E"
@@ -86,7 +87,7 @@ def pick_featured(results: list[EventResult]) -> EventResult:
 def _price_chart(r: EventResult) -> str:
     p = Plot(900, 320, 0, CLOSE_MINUTE, 0, 1)
     p.grid(range(0, CLOSE_MINUTE + 1, 15), [0, 0.25, 0.5, 0.75, 1.0], xfmt=lambda t: f"{t}m", yfmt=lambda v: f"{int(v * 100)}%")
-    p.hline(0.80, AMBER, "80% surge rule")
+    p.hline(DEFAULT_THRESHOLD, AMBER, f"{DEFAULT_THRESHOLD:.0%} surge rule")
     p.line(range(len(r.prices)), r.prices, BLUE, 3)
     if r.alert_minute is not None:
         p.vline(r.alert_minute, AMBER, f"alert, minute {r.alert_minute}", anchor="end")
@@ -97,18 +98,19 @@ def _price_chart(r: EventResult) -> str:
 
 
 def _viewer_chart(r: EventResult) -> str:
-    top = max(max(r.viewers), THRESHOLD) * 1.08 / 1e6
+    average = rolling_audience(r.viewers)
+    top = max(max(average), THRESHOLD) * 1.08 / 1e6
     p = Plot(900, 280, 0, MINUTES - 1, 0, top)
-    p.grid(range(0, MINUTES, 30), [0, 10, 20, round(top / 5) * 5 if top > 25 else 25], xfmt=lambda t: f"{t}m", yfmt=lambda v: f"{v:g}M")
+    p.grid(range(0, MINUTES, 30), [0, 10, 20, int(top // 5) * 5], xfmt=lambda t: f"{t}m", yfmt=lambda v: f"{v:g}M")
     p.hline(THRESHOLD / 1e6, RED, "25M threshold")
     p.vline(CLOSE_MINUTE, MUTED, "trading closes", anchor="start")
     if r.alert_minute is not None:
         p.vline(r.alert_minute, AMBER, "alert", anchor="end")
     if r.crossing_minute is not None:
-        p.dot(r.crossing_minute, THRESHOLD / 1e6, RED, 6)
-    p.line(range(MINUTES), [v / 1e6 for v in r.viewers], GREEN, 2.5)
+        p.dot(r.crossing_minute, average[r.crossing_minute] / 1e6, RED, 6)
+    p.line(range(MINUTES), [v / 1e6 for v in average], GREEN, 2.5)
     p.axis_label("minutes since the stream opened", "x")
-    p.axis_label("concurrent viewers (synthetic)", "y")
+    p.axis_label("five-minute average viewers", "y")
     return p.svg("Synthetic concurrent viewership for the featured event")
 
 
@@ -127,28 +129,122 @@ def _calibration_chart(card: Scorecard) -> str:
 
 
 def _tamper_demo(r: EventResult) -> str:
-    forged = copy.deepcopy(r.ledger)
-    trade = next(e for e in forged.entries if e.kind == "trade")
-    trade.payload["shares"] = trade.payload["shares"] * 10
-    ok, bad = forged.verify()
     original_ok, _ = r.ledger.verify()
-    return (f"Original ledger: <b style='color:{GREEN}'>{'verified' if original_ok else 'FAILED'}</b> "
-            f"({len(r.ledger.entries)} entries, head <code>{r.ledger.head[:16]}…</code>). "
-            f"After multiplying one trade's shares by 10: <b style='color:{RED}'>{'verified' if ok else f'rejected at entry {bad}'}</b>.")
+    badge = '<b class="pass">verified</b>' if original_ok else '<b class="fail">FAILED</b>'
+    summary = (
+        f"Original ledger {badge} "
+        f"({r.ledger.checkpoint.count} entries, final hash <code>{r.ledger.checkpoint.head[:16]}…</code>)."
+    )
+    checks = []
+    for label in ("Changed trade size", "Removed final settlement"):
+        forged = copy.deepcopy(r.ledger)
+        if label == "Changed trade size":
+            trade = next((e for e in forged.entries if e.kind == "trade"), None)
+            if trade is None:
+                continue
+            trade.payload["shares"] *= 10
+        else:
+            forged.entries.pop()
+        ok, bad = forged.verify()
+        result = "unexpectedly passed" if ok else f"detected at entry {bad}"
+        checks.append(f"<li>{label} · <b>{result}</b></li>")
+    return f"<p>{summary}</p><p>Integrity checks on copies of this ledger</p><ul>{''.join(checks)}</ul>"
+
+
+def _event_summary(r: EventResult) -> str:
+    alert, crossing = r.alert_minute, r.crossing_minute
+    if alert is None:
+        return ("No review was triggered. The audience stayed below the target." if crossing is None
+                else f"The audience reached the target at minute {crossing} without an alert.")
+    review = alert + REVIEW_MINUTES
+    text = f"The rule fired at minute {alert}. The simulated reviewer signed off at minute {review}. "
+    if crossing is None:
+        return text + "The audience stayed below the target, so this was a false alarm."
+    text += f"The five-minute average reached 25 million at minute {crossing}. "
+    if review >= crossing:
+        return text + "The review finished too late to act before the crossing."
+    return text + f"That left {crossing - review} minutes to act."
+
+
+def _minutes(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:g} min"
+
+
+def _decision_panel(sweep: list[dict]) -> tuple[str, str]:
+    """Render keyboard-accessible, precomputed scenarios without scripts or network calls."""
+    choices, rules, panels = [], [], []
+    defaults = sweep[0]["review_minutes"]
+    total = sweep[0]["positive_events"]
+    for minutes in sweep[0]["timely_by_delay"]:
+        ident = f"delay-{minutes}"
+        checked = " checked" if minutes == defaults else ""
+        choices.append(f'<input type="radio" name="delay" id="{ident}"{checked}>'
+                       f'<label for="{ident}">{minutes} min</label>')
+        rules.append(f"#{ident}:checked ~ .view-{minutes} {{display:block}}")
+        rows = []
+        for row in sweep:
+            count = row["timely_by_delay"][minutes]
+            threshold = row["threshold"]
+            width = 100 * count / total if total else 0
+            mark = ' <small>default</small>' if threshold == DEFAULT_THRESHOLD else ''
+            count_label = f"{count} of {total}" if total else "n/a"
+            rows.append(
+                f'<tr><th scope="row">{threshold:.0%}{mark}</th>'
+                f'<td class="count">{count_label}<div class="track"><i style="width:{width:.2f}%"></i></div></td>'
+                f'<td>{row["false_alarms"]}</td><td>{row["alerts"]}</td>'
+                f'<td>{_pct(row["precision"])}</td><td>{_pct(row["recall"])}</td>'
+                f'<td>{_minutes(row["median_lead_minutes"])}</td><td>{row["at_or_after"]}</td></tr>'
+            )
+        by_threshold = {row["threshold"]: row for row in sweep}
+        summary = ""
+        if total and 0.7 in by_threshold and DEFAULT_THRESHOLD in by_threshold:
+            low, high = by_threshold[0.7], by_threshold[DEFAULT_THRESHOLD]
+            gain = low["timely_by_delay"][minutes] - high["timely_by_delay"][minutes]
+            extra = low["false_alarms"] - high["false_alarms"]
+            summary = (f'<p class="summary">Moving the threshold from {DEFAULT_THRESHOLD:.0%} to 70% '
+                       f'adds <b>{gain} timely reviews</b> and <strong>{extra} false alarms</strong>.</p>')
+        elif not total:
+            summary = "<p>No event reached 25 million. Recall is undefined for this season.</p>"
+        panels.append(f"""
+        <div class="scenario view-{minutes}">
+        {summary}
+        <div class="scroll" tabindex="0" role="region" aria-label="Threshold results for {minutes} minutes of review">
+        <table class="comparison"><thead><tr>
+        <th>Threshold</th><th>Timely reviews</th><th>False alarms</th><th>Alerts</th>
+        <th>Precision</th><th>Recall</th><th>Median lead</th><th>At or after target</th>
+        </tr></thead><tbody>{''.join(rows)}</tbody></table></div></div>""")
+    panel = f"""
+    <section id="review"><h2>How much time does the team need?</h2>
+    <p>Replay the same events with different approval delays. A review counts as timely only if
+    it finishes <b>before</b> the audience reaches 25 million. Each alert requires two consecutive minutes
+    at or above its threshold.</p>
+    <fieldset class="panel"><legend>Review time</legend>
+    {''.join(choices)}
+{''.join(panels)}
+    <details><summary>How to read these results</summary>
+    <p>Precision measures how often an alert was right. Recall measures how many events reaching the target had an alert.
+    Both include correct alerts that arrived too late. Median lead uses correct alerts at or before the crossing.
+    The last column counts alerts at or after it. Same-minute alerts have zero lead.</p>
+    <p>Only timely reviews depend on the delay. The market still runs with the {DEFAULT_THRESHOLD:.0%} rule
+    and a {REVIEW_MINUTES}-minute simulated approval. The replay never changes a price or an approval.</p></details>
+    </fieldset></section>"""
+    return panel.strip(), "".join(rules)
 
 
 def render(results: list[EventResult], card: Scorecard, sweep: list[dict], out: Path) -> Path:
     r = pick_featured(results)
     indiv_avg = sum(card.trader_brier.values()) / len(card.trader_brier)
     improvement = 1 - card.market_brier / indiv_avg
-    lead = r.crossing_minute - r.alert_minute if (r.alert_minute is not None and r.crossing_minute is not None) else None
+    comparison, rules = _decision_panel(sweep)
+    direction = "lower" if improvement >= 0 else "higher"
+    relative = f"{abs(improvement):.0%}"
     s = r.settlement
 
     tiles = [
         (f"{card.events}", "synthetic live events simulated"),
         (f"{card.reconciled}/{card.events}", "settlements reconciled to the share"),
         (f"{card.ledgers_verified}/{card.events}", "audit ledgers verified"),
-        (f"{improvement * 100:.0f}%", "lower forecast error than the average participant"),
+        (relative, f"{direction} forecast error than the average participant"),
     ]
     tiles_html = "".join(
         f'<div class="tile"><div class="big">{_esc(v)}</div><div class="lbl">{_esc(l)}</div></div>' for v, l in tiles)
@@ -158,25 +254,61 @@ def render(results: list[EventResult], card: Scorecard, sweep: list[dict], out: 
         for name, b in sorted(card.trader_brier.items(), key=lambda kv: kv[1]))
     board_rows = f"<tr class='hl'><td>the market (all four pooled)</td><td>{card.market_brier:.3f}</td></tr>" + board_rows
 
-    sweep_rows = "".join(
-        f"<tr{' class=hl' if row['threshold'] == 0.7 else ''}><td>{int(row['threshold'] * 100)}%</td><td>{row['alerts']}</td>"
-        f"<td>{row['false_alarms']}</td><td>{_pct(row['precision'])}</td><td>{_pct(row['recall'])}</td>"
-        f"<td>{'n/a' if row['median_lead_minutes'] is None else f'{row['median_lead_minutes']:g} min'}</td></tr>"
-        for row in sweep)
-
+    styles = """*{box-sizing:border-box}
+.tile,.panel{min-width:0}
+.tile:first-child .big{color:var(--amber)}
+.tile:nth-child(2) .big,.tile:nth-child(3) .big,.pass,.summary b{color:var(--green)}
+.tile:last-child .big{color:var(--blue)}
+.lbl,.note,small{color:#b2bbc7}
+legend{padding:0 8px;color:#d5dbe6;font-weight:600}
+fieldset.panel{padding-top:12px}
+input[type=radio]{position:absolute;opacity:0;width:1px;height:1px}
+label{display:inline-block;padding:9px 17px;margin:4px 6px 4px 0;border-radius:8px;border:1px solid #657286;cursor:pointer;color:#e8eaf0;font-weight:600}
+label:hover{background:#283342}
+input:checked+label{background:var(--amber);border-color:var(--amber);color:#18130d}
+input:focus-visible+label,:focus-visible{outline:3px solid #93caff;outline-offset:4px}
+.scenario{display:none}
+.summary{margin:16px 0 8px;max-width:none}
+.fail{color:#ff8277}
+.summary strong,small{color:var(--amber)}
+.scroll{overflow-x:auto}
+.comparison{min-width:820px}
+.comparison td,.comparison th{padding:11px 8px;text-align:right}
+.comparison th[scope=row]{font-weight:700;color:#f7f7f7}
+.comparison th:first-child,.comparison th:nth-child(2),.comparison .count{text-align:left}
+.count{min-width:144px}
+.track{background:#323d4b;height:5px;border-radius:4px;margin:5px 0}
+.track i{display:block;height:100%;background:var(--green);border-radius:4px}
+summary{cursor:pointer;color:#9ccfff;font-weight:600}
+details{margin-top:18px}
+code{overflow-wrap:anywhere}
+.chart{min-width:670px}
+@media(max-width:940px){
+ .comparison th:first-child{position:sticky;left:0;background:#161b22;box-shadow:1px 0 #38404c}
+ .scenario .scroll:before{content:"Scroll across for more metrics";display:block;color:#b2bbc7;font-size:14px}
+}
+.row>.panel{min-width:0}
+@media(max-width:700px){
+ main{padding:24px 14px 36px}.panel{padding:13px}.tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ .tile{padding:11px}.big{font-size:clamp(1.15rem,5vw,1.7rem)}.lbl,.note{font-size:.875rem}
+ label{font-size:14px;padding:10px 8px;margin-right:3px}
+ th,td{padding:8px 6px}small{display:block}
+}
+"""
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BingeBook: an internal prediction market for live-event ad yield</title>
 <style>
-body{{margin:0;background:{BG};color:{INK};font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.5}}
-main{{max-width:1040px;margin:0 auto;padding:40px 20px 64px}}
-h1{{font-size:40px;line-height:1.1;margin:8px 0 12px;letter-spacing:-0.02em}}
-h2{{font-size:22px;margin:40px 0 8px}}
-p{{color:#DCD8D0;max-width:760px}}
+:root{{--green:{GREEN};--blue:{BLUE};--amber:{AMBER}}}
+body{{margin:0;background:{BG};color:{INK};font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.5;font-variant-numeric:tabular-nums}}
+main{{max-width:1100px;margin:0 auto;padding:40px 20px 64px}}
+h1{{font-size:clamp(2.6rem,6vw,4rem);line-height:1.1;margin:8px 0 12px;letter-spacing:-.045em}}
+h2{{font-size:clamp(1.3rem,3vw,1.6rem);letter-spacing:-.025em;margin:40px 0 8px}}
+p{{color:#DCD8D0;max-width:80ch}}
 .eyebrow{{font-family:ui-monospace,Menlo,monospace;font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:{AMBER}}}
 .note{{font-size:14px;color:{MUTED}}}
 .tiles{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:24px 0}}
-.tile{{background:{PANEL};border:1px solid {BORDER};border-radius:14px;padding:18px}}
+.tile{{background:{PANEL};border:1px solid {BORDER};border-radius:14px;padding:18px 20px}}
 .big{{font-size:32px;font-weight:700}}
 .lbl{{font-size:14px;color:{MUTED}}}
 .panel{{background:{PANEL};border:1px solid {BORDER};border-radius:16px;padding:20px;margin:12px 0}}
@@ -186,22 +318,21 @@ th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid {BORDER}}}
 th{{color:{MUTED};font-weight:500}}
 tr.hl td{{color:{AMBER};font-weight:600}}
 code{{font-family:ui-monospace,Menlo,monospace;font-size:13px;color:{INK}}}
-.callout{{border-left:0;border:1px dashed {AMBER};border-radius:12px;padding:14px 18px;margin:16px 0}}
+{styles}
+{rules}
 </style></head><body><main>
 <div class="eyebrow">Synthetic data · play money · not affiliated with any streaming service</div>
 <h1>BingeBook</h1>
-<p>An internal prediction market for live-event ad yield. Sales planners, ad ops, content marketing and a forecast agent
-trade play-money contracts on one question: <b>will peak concurrent viewers reach 25 million?</b> When the market's
-implied probability holds above 80%, BingeBook recommends a CPM-floor review before the remaining ad breaks sell too cheaply.
-Every market resolves against what actually happened, and every forecaster is scored.</p>
+<p>Should the ad sales team review its minimum price for the remaining breaks?
+Four simulated participants trade on whether the five-minute average audience will reach
+<b>25 million viewers</b>. A sustained {DEFAULT_THRESHOLD:.0%} probability triggers a human review.
+The market never changes an ad price.</p>
 <div class="tiles">{tiles_html}</div>
-
+{comparison}
 <h2>One event, minute by minute</h2>
-<p>Event <code>{_esc(r.event_id)}</code>. The surge rule fired at minute {r.alert_minute}; the 5-minute average audience crossed 25 million
-at minute {r.crossing_minute}{f', a {lead}-minute warning' if lead is not None else ''}. The recommendation stayed
-<b>pending</b> until a reviewer signed off. The market can propose; the system decides what is authorized.</p>
-<div class="panel">{_price_chart(r)}</div>
-<div class="panel">{_viewer_chart(r)}</div>
+<p>Event <code>{_esc(r.event_id)}</code> · {_event_summary(r)}</p>
+<div class="panel scroll" tabindex="0" role="region" aria-label="Forecast timeline"><div class="chart">{_price_chart(r)}</div></div>
+<div class="panel scroll" tabindex="0" role="region" aria-label="Audience timeline"><div class="chart">{_viewer_chart(r)}</div></div>
 
 <h2>Measure the forecasters</h2>
 <div class="row">
@@ -209,16 +340,8 @@ at minute {r.crossing_minute}{f', a {lead}-minute warning' if lead is not None e
 "70% forecasts happen 70% of the time." Bigger dots hold more events.</p>{_calibration_chart(card)}</div>
 <div class="panel"><p class="note" style="margin-top:0">Brier score at market close (lower is better; 0.25 is a coin flip).</p>
 <table><tr><th>Forecaster</th><th>Brier score</th></tr>{board_rows}</table>
-<p class="note">Pooling beat the average participant by {improvement * 100:.0f}%. The forecast agent on its own
-scored {card.trader_brier['forecast_agent']:.3f}; the market's value is combining it with three human reads.</p></div>
+<p class="note">The market’s forecast error was {relative} {direction} than the participant average of {indiv_avg:.3f}. Compare it with the forecast agent alone.</p></div>
 </div>
-
-<h2>Tune the rule on outcomes, not intuition</h2>
-<p>Every price path replayed under four alert thresholds (2 consecutive minutes above the line).</p>
-<div class="panel"><table><tr><th>Threshold</th><th>Alerts</th><th>False alarms</th><th>Precision</th><th>Recall</th><th>Median warning</th></tr>{sweep_rows}</table></div>
-<div class="callout">At 80% the rule never cried wolf, but it caught only {_pct(sweep[2]['recall'])} of sellouts with about
-{sweep[2]['median_lead_minutes']} minutes to spare. At 70% it kept precision at {_pct(sweep[1]['precision'])} while catching
-{_pct(sweep[1]['recall'])}, with a median {sweep[1]['median_lead_minutes']}-minute warning. The data, not the first guess, sets the threshold.</div>
 
 <h2>Settlement that reconciles</h2>
 <div class="panel"><table>
@@ -230,19 +353,11 @@ scored {card.trader_brier['forecast_agent']:.3f}; the market's value is combinin
 <tr><td>Market maker result (cap: −{s['subsidy_cap']:.2f})</td><td>{s['market_maker_pnl']:+.2f}</td></tr>
 <tr class="hl"><td>Reconciled</td><td>{'yes' if s['reconciled'] else 'NO'}</td></tr>
 </table>
-<p class="note">{_tamper_demo(r)}</p></div>
-
-<h2>Roadmap: three more markets on the same engine</h2>
-<div class="panel"><table>
-<tr><th>Market</th><th>Question it trades</th><th>Signal it raises</th></tr>
-<tr><td>Premiere-to-Payoff Forecaster</td><td>Will a new title reach a top-10 chart within 72 hours?</td><td>De-risk upfront sponsorship packages</td></tr>
-<tr><td>Brand-Safety Circuit Breaker</td><td>Will controversy around a title trigger advertiser pause requests?</td><td>Shift impressions to adjacent inventory early</td></tr>
-<tr><td>Ad-Tier Churn &amp; Frequency Optimizer</td><td>Will a higher ad load push 30-day churn past a set threshold?</td><td>Test ad load against retention before rollout</td></tr>
-</table></div>
+<div class="note">{_tamper_demo(r)}</div></div>
 
 <p class="note" style="margin-top:32px">All viewership, participants and outcomes are simulated. No real money, no payouts,
 no real platform data. This is a reference implementation for decision intelligence, not a production system.
-Generated by <code>python -m bingebook.cli</code>; every figure above is queryable in <code>out/bingebook.duckdb</code>.</p>
+Generated with <code>python -m bingebook.cli</code>. The simulation writes a DuckDB database and a separate ledger checkpoint file.</p>
 </main></body></html>"""
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")

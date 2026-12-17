@@ -20,3 +20,21 @@ def test_never_fires_below_threshold():
     rule = SurgeRule("m", Ledger())
     assert all(rule.observe(t, 0.79) is None for t in range(50))
     assert rule.fired_at is None
+
+
+def test_replayed_or_missing_minutes_and_invalid_approvals():
+    import pytest
+
+    rule = SurgeRule("m", Ledger())
+    assert rule.observe(2, 0.8) is None
+    assert rule.observe(2, 0.8) is None
+    assert rule.observe(4, 0.8) is None
+    message = rule.observe(5, 0.8)
+    for minute, name in [(4, "reviewer"), (5, "  ")]:
+        with pytest.raises(ValueError):
+            rule.approve(minute, name)
+    rule.approve(7, "reviewer")
+    with pytest.raises(ValueError):
+        rule.approve(8, "reviewer")
+    assert message["status"] == "pending_approval"
+    assert len(rule.ledger.entries) == 2
